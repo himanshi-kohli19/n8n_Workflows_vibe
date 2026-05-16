@@ -1,0 +1,1288 @@
+{
+  "name": "Meta Ads Campaign Queue - Google Sheets Approval",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "d6fbc2ac-4b60-43a2-8d5c-1d7fc6e3f39f",
+      "name": "Daily 9 AM IST",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1180,
+        60
+      ],
+      "notes": "Set the workflow timezone to Asia/Kolkata in n8n workflow settings."
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $vars.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "campaign_queue",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "bdbf6e4d-df3f-41b4-b0e7-e984aa9d83ec",
+      "name": "Read campaign_queue",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        -960,
+        60
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "__REPLACE_WITH_N8N_GOOGLE_CREDENTIAL_ID__",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const now = new Date().toISOString();\n\nconst requiredForDraft = [\n  'queue_id',\n  'status',\n  'campaign_name',\n  'ad_account_id',\n  'page_id',\n  'pixel_id',\n  'conversion_event',\n  'destination_url',\n  'creative_asset_url',\n  'primary_text',\n  'headline',\n  'cta',\n  'target_countries',\n  'age_min',\n  'age_max',\n  'daily_budget',\n  'currency',\n  'start_date',\n  'end_date',\n];\n\nfunction clean(value) {\n  return value === undefined || value === null ? '' : String(value).trim();\n}\n\nfunction hasAllMetaIds(row) {\n  return clean(row.meta_campaign_id) && clean(row.meta_adset_id) && clean(row.meta_creative_id) && clean(row.meta_ad_id);\n}\n\nfunction parseCountries(value) {\n  return clean(value)\n    .split(',')\n    .map((country) => country.trim().toUpperCase())\n    .filter(Boolean);\n}\n\nfunction minorUnits(amount) {\n  const parsed = Number(clean(amount));\n  if (!Number.isFinite(parsed) || parsed <= 0) return null;\n  return Math.round(parsed * 100);\n}\n\nreturn items.map((item) => {\n  const row = item.json;\n  const status = clean(row.status).toUpperCase();\n  const queueId = clean(row.queue_id);\n  const output = {\n    ...row,\n    status,\n    queue_id: queueId,\n    last_run_at: now,\n    last_error: '',\n    _action: 'SKIP',\n  };\n\n  if (!queueId) {\n    output._action = 'ERROR';\n    output.status = 'ERROR';\n    output.last_error = 'Missing queue_id. Add a stable unique queue_id so the workflow can update this row safely.';\n    return { json: output };\n  }\n\n  if (['DRAFTED', 'PUBLISHED', 'ERROR', ''].includes(status)) {\n    return { json: output };\n  }\n\n  if (status === 'NEW') {\n    if (hasAllMetaIds(row)) {\n      output._action = 'SKIP';\n      output.status = 'DRAFTED';\n      output.last_error = 'Row already has Meta IDs, so no duplicate draft was created. Review and mark APPROVED when ready.';\n      return { json: output };\n    }\n\n    const missing = requiredForDraft.filter((field) => !clean(row[field]));\n    const countries = parseCountries(row.target_countries);\n    const dailyBudgetMinor = minorUnits(row.daily_budget);\n\n    if (missing.length || !countries.length || !dailyBudgetMinor) {\n      output._action = 'ERROR';\n      output.status = 'ERROR';\n      output.last_error = [\n        missing.length ? `Missing required fields: ${missing.join(', ')}` : '',\n        !countries.length ? 'target_countries must contain at least one ISO country code, for example IN or US.' : '',\n        !dailyBudgetMinor ? 'daily_budget must be a positive number in major currency units.' : '',\n      ].filter(Boolean).join(' ');\n      return { json: output };\n    }\n\n    output._action = 'DRAFT';\n    output._targeting = { geo_locations: { countries } };\n    output._daily_budget_minor = dailyBudgetMinor;\n    output._age_min = Number(row.age_min);\n    output._age_max = Number(row.age_max);\n    return { json: output };\n  }\n\n  if (status === 'APPROVED') {\n    if (!hasAllMetaIds(row)) {\n      output._action = 'ERROR';\n      output.status = 'ERROR';\n      output.last_error = 'APPROVED rows must have meta_campaign_id, meta_adset_id, meta_creative_id, and meta_ad_id before publishing.';\n      return { json: output };\n    }\n\n    output._action = 'PUBLISH';\n    return { json: output };\n  }\n\n  output._action = 'ERROR';\n  output.status = 'ERROR';\n  output.last_error = `Unsupported status \"${status}\". Use NEW, DRAFTED, APPROVED, PUBLISHED, or ERROR.`;\n  return { json: output };\n});"
+      },
+      "id": "ecf41c90-b29a-46b4-9c4f-d9a849e97738",
+      "name": "Validate and route rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -740,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "action-error",
+              "leftValue": "={{ $json._action }}",
+              "rightValue": "ERROR",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "adc23713-4520-402e-a1e5-363f0a569ebf",
+      "name": "Has validation error?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -520,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $vars.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "campaign_queue",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "queue_id": "={{ $json.queue_id }}",
+            "status": "ERROR",
+            "last_run_at": "={{ $json.last_run_at }}",
+            "last_error": "={{ $json.last_error }}"
+          },
+          "matchingColumns": [
+            "queue_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "afa9a551-07b7-457e-af59-f3f56a1f46d7",
+      "name": "Write validation error",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        -300,
+        -160
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "__REPLACE_WITH_N8N_GOOGLE_CREDENTIAL_ID__",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "action-draft",
+              "leftValue": "={{ $json._action }}",
+              "rightValue": "DRAFT",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "e31890f9-a726-405d-b54a-b7f32bbfd5ec",
+      "name": "Should draft?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -300,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + ($vars.META_GRAPH_API_VERSION || 'v25.0') + '/act_' + $json.ad_account_id + '/campaigns' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $vars.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "name",
+              "value": "={{ $json.campaign_name }}"
+            },
+            {
+              "name": "objective",
+              "value": "OUTCOME_SALES"
+            },
+            {
+              "name": "status",
+              "value": "PAUSED"
+            },
+            {
+              "name": "special_ad_categories",
+              "value": "[]"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "c5b20835-a562-488d-a4bd-4d3e08a0da97",
+      "name": "Meta create campaign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -60,
+        20
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const original = $('Should draft?').item.json;\nconst response = $json;\n\nif (response.error || !response.id) {\n  return [{\n    json: {\n      ...original,\n      _action: 'ERROR',\n      status: 'ERROR',\n      last_error: `Meta campaign creation failed: ${JSON.stringify(response.error || response)}`,\n    },\n  }];\n}\n\nreturn [{\n  json: {\n    ...original,\n    meta_campaign_id: response.id,\n  },\n}];"
+      },
+      "id": "fc491216-3e89-4f7b-a0a9-2ab2ccfb68d2",
+      "name": "Capture campaign ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        160,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "campaign-error",
+              "leftValue": "={{ $json._action }}",
+              "rightValue": "ERROR",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "bb8afb6e-fb5f-4e5f-8682-5a196fb4323f",
+      "name": "Campaign failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        380,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + ($vars.META_GRAPH_API_VERSION || 'v25.0') + '/act_' + $json.ad_account_id + '/adsets' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $vars.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "name",
+              "value": "={{ $json.campaign_name + ' - Ad Set' }}"
+            },
+            {
+              "name": "campaign_id",
+              "value": "={{ $json.meta_campaign_id }}"
+            },
+            {
+              "name": "daily_budget",
+              "value": "={{ $json._daily_budget_minor }}"
+            },
+            {
+              "name": "billing_event",
+              "value": "IMPRESSIONS"
+            },
+            {
+              "name": "optimization_goal",
+              "value": "OFFSITE_CONVERSIONS"
+            },
+            {
+              "name": "bid_strategy",
+              "value": "LOWEST_COST_WITHOUT_CAP"
+            },
+            {
+              "name": "start_time",
+              "value": "={{ $json.start_date }}"
+            },
+            {
+              "name": "end_time",
+              "value": "={{ $json.end_date }}"
+            },
+            {
+              "name": "targeting",
+              "value": "={{ JSON.stringify({ geo_locations: $json._targeting.geo_locations, age_min: $json._age_min, age_max: $json._age_max }) }}"
+            },
+            {
+              "name": "promoted_object",
+              "value": "={{ JSON.stringify({ pixel_id: $json.pixel_id, custom_event_type: $json.conversion_event }) }}"
+            },
+            {
+              "name": "status",
+              "value": "PAUSED"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "a46d831f-5d89-4baa-8fdf-e1a4a4a67d9c",
+      "name": "Meta create ad set",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        620,
+        120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const original = $('Campaign failed?').item.json;\nconst response = $json;\n\nif (response.error || !response.id) {\n  return [{\n    json: {\n      ...original,\n      _action: 'ERROR',\n      status: 'ERROR',\n      last_error: `Meta ad set creation failed: ${JSON.stringify(response.error || response)}`,\n    },\n  }];\n}\n\nreturn [{ json: { ...original, meta_adset_id: response.id } }];"
+      },
+      "id": "a44bfb94-c588-41c9-a5be-cdce4db398cc",
+      "name": "Capture ad set ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "adset-error",
+              "leftValue": "={{ $json._action }}",
+              "rightValue": "ERROR",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a68a3f58-75b9-4624-a184-b7f67461cd89",
+      "name": "Ad set failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1060,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + ($vars.META_GRAPH_API_VERSION || 'v25.0') + '/act_' + $json.ad_account_id + '/adcreatives' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $vars.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "name",
+              "value": "={{ $json.campaign_name + ' - Creative' }}"
+            },
+            {
+              "name": "object_story_spec",
+              "value": "={{ JSON.stringify({ page_id: $json.page_id, link_data: { link: $json.destination_url, message: $json.primary_text, name: $json.headline, description: $json.description || '', picture: $json.creative_asset_url, call_to_action: { type: $json.cta, value: { link: $json.destination_url } } } }) }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "b2134a74-4297-4493-b373-fe17bc5a722a",
+      "name": "Meta create creative",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1300,
+        220
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const original = $('Ad set failed?').item.json;\nconst response = $json;\n\nif (response.error || !response.id) {\n  return [{\n    json: {\n      ...original,\n      _action: 'ERROR',\n      status: 'ERROR',\n      last_error: `Meta creative creation failed: ${JSON.stringify(response.error || response)}`,\n    },\n  }];\n}\n\nreturn [{ json: { ...original, meta_creative_id: response.id } }];"
+      },
+      "id": "bb881446-d66e-4297-8ed7-62259e0690ec",
+      "name": "Capture creative ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "creative-error",
+              "leftValue": "={{ $json._action }}",
+              "rightValue": "ERROR",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d548923f-1887-4c34-8234-d8f26f241be2",
+      "name": "Creative failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1740,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + ($vars.META_GRAPH_API_VERSION || 'v25.0') + '/act_' + $json.ad_account_id + '/ads' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $vars.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "name",
+              "value": "={{ $json.campaign_name + ' - Ad' }}"
+            },
+            {
+              "name": "adset_id",
+              "value": "={{ $json.meta_adset_id }}"
+            },
+            {
+              "name": "creative",
+              "value": "={{ JSON.stringify({ creative_id: $json.meta_creative_id }) }}"
+            },
+            {
+              "name": "status",
+              "value": "PAUSED"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "dd0994a9-c83b-46c6-9fea-a706340b2401",
+      "name": "Meta create paused ad",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const original = $('Creative failed?').item.json;\nconst response = $json;\n\nif (response.error || !response.id) {\n  return [{\n    json: {\n      ...original,\n      _action: 'ERROR',\n      status: 'ERROR',\n      last_error: `Meta ad creation failed: ${JSON.stringify(response.error || response)}`,\n    },\n  }];\n}\n\nconst draftPayload = {\n  campaign_id: original.meta_campaign_id,\n  adset_id: original.meta_adset_id,\n  creative_id: original.meta_creative_id,\n  ad_id: response.id,\n  status: 'PAUSED',\n  approval_next_step: 'Review in Meta Ads Manager and change sheet status to APPROVED when ready to publish.',\n};\n\nreturn [{\n  json: {\n    ...original,\n    meta_ad_id: response.id,\n    status: 'DRAFTED',\n    draft_payload: JSON.stringify(draftPayload),\n    last_error: '',\n  },\n}];"
+      },
+      "id": "ed52a0cf-f713-4b65-9eeb-9638c842cf12",
+      "name": "Capture ad ID and draft summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "ad-error",
+              "leftValue": "={{ $json._action }}",
+              "rightValue": "ERROR",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b7949d5d-89b3-4428-86d8-c92932860c87",
+      "name": "Ad failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2420,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $vars.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "campaign_queue",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "queue_id": "={{ $json.queue_id }}",
+            "status": "DRAFTED",
+            "meta_campaign_id": "={{ $json.meta_campaign_id }}",
+            "meta_adset_id": "={{ $json.meta_adset_id }}",
+            "meta_creative_id": "={{ $json.meta_creative_id }}",
+            "meta_ad_id": "={{ $json.meta_ad_id }}",
+            "draft_payload": "={{ $json.draft_payload }}",
+            "last_run_at": "={{ $json.last_run_at }}",
+            "last_error": ""
+          },
+          "matchingColumns": [
+            "queue_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "ba7d3fd2-f8b5-4f24-a6fa-7a89f15c908c",
+      "name": "Write DRAFTED row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2660,
+        420
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "__REPLACE_WITH_N8N_GOOGLE_CREDENTIAL_ID__",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $vars.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "campaign_queue",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "queue_id": "={{ $json.queue_id }}",
+            "status": "ERROR",
+            "last_run_at": "={{ $json.last_run_at }}",
+            "last_error": "={{ $json.last_error }}"
+          },
+          "matchingColumns": [
+            "queue_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "af91c49e-67bb-4400-ae2d-8d29bd2f2067",
+      "name": "Write Meta draft error",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2660,
+        180
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "__REPLACE_WITH_N8N_GOOGLE_CREDENTIAL_ID__",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "action-publish",
+              "leftValue": "={{ $json._action }}",
+              "rightValue": "PUBLISH",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a36ff6c9-3bc7-4ac2-98fe-a2aeb4c763a8",
+      "name": "Should publish?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -60,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + ($vars.META_GRAPH_API_VERSION || 'v25.0') + '/' + $json.meta_campaign_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $vars.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "ACTIVE"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "a59b3811-3620-44d7-8083-7dc630ec5d3c",
+      "name": "Meta activate campaign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        180,
+        520
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + ($vars.META_GRAPH_API_VERSION || 'v25.0') + '/' + $('Should publish?').item.json.meta_adset_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $vars.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "ACTIVE"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "ce61f836-5b96-4d3b-b23f-26c89d2cf654",
+      "name": "Meta activate ad set",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        400,
+        520
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/' + ($vars.META_GRAPH_API_VERSION || 'v25.0') + '/' + $('Should publish?').item.json.meta_ad_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $vars.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "ACTIVE"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "b5ec88ba-a545-4ddf-b16a-8bbb95f185f4",
+      "name": "Meta activate ad",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        620,
+        520
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const original = $('Should publish?').item.json;\nconst responses = [\n  $('Meta activate campaign').item.json,\n  $('Meta activate ad set').item.json,\n  $('Meta activate ad').item.json,\n];\nconst failed = responses.find((response) => response.error || response.success === false);\n\nif (failed) {\n  return [{\n    json: {\n      ...original,\n      status: 'ERROR',\n      last_error: `Meta publish failed: ${JSON.stringify(failed.error || failed)}`,\n    },\n  }];\n}\n\nreturn [{\n  json: {\n    ...original,\n    status: 'PUBLISHED',\n    published_at: new Date().toISOString(),\n    last_error: '',\n  },\n}];"
+      },
+      "id": "e582d16d-7f50-44c1-a318-0daecfb65749",
+      "name": "Capture publish result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "publish-error",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "ERROR",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "cba46092-8763-4253-9f37-3135a37b32c8",
+      "name": "Publish failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1060,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $vars.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "campaign_queue",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "queue_id": "={{ $json.queue_id }}",
+            "status": "PUBLISHED",
+            "published_at": "={{ $json.published_at }}",
+            "last_run_at": "={{ $json.last_run_at }}",
+            "last_error": ""
+          },
+          "matchingColumns": [
+            "queue_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "f6b78107-2f69-4162-b63a-60e3b41423c3",
+      "name": "Write PUBLISHED row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1300,
+        620
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "__REPLACE_WITH_N8N_GOOGLE_CREDENTIAL_ID__",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $vars.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "campaign_queue",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "queue_id": "={{ $json.queue_id }}",
+            "status": "ERROR",
+            "meta_campaign_id": "={{ $json.meta_campaign_id || '' }}",
+            "meta_adset_id": "={{ $json.meta_adset_id || '' }}",
+            "meta_creative_id": "={{ $json.meta_creative_id || '' }}",
+            "meta_ad_id": "={{ $json.meta_ad_id || '' }}",
+            "last_run_at": "={{ $json.last_run_at }}",
+            "last_error": "={{ $json.last_error }}"
+          },
+          "matchingColumns": [
+            "queue_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "d421521b-d675-4616-aeba-ecace2d4a34c",
+      "name": "Write publish error",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1300,
+        400
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "__REPLACE_WITH_N8N_GOOGLE_CREDENTIAL_ID__",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Daily 9 AM IST": {
+      "main": [
+        [
+          {
+            "node": "Read campaign_queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read campaign_queue": {
+      "main": [
+        [
+          {
+            "node": "Validate and route rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and route rows": {
+      "main": [
+        [
+          {
+            "node": "Has validation error?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has validation error?": {
+      "main": [
+        [
+          {
+            "node": "Write validation error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Should draft?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should draft?": {
+      "main": [
+        [
+          {
+            "node": "Meta create campaign",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Should publish?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta create campaign": {
+      "main": [
+        [
+          {
+            "node": "Capture campaign ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Capture campaign ID": {
+      "main": [
+        [
+          {
+            "node": "Campaign failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Campaign failed?": {
+      "main": [
+        [
+          {
+            "node": "Write Meta draft error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Meta create ad set",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta create ad set": {
+      "main": [
+        [
+          {
+            "node": "Capture ad set ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Capture ad set ID": {
+      "main": [
+        [
+          {
+            "node": "Ad set failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ad set failed?": {
+      "main": [
+        [
+          {
+            "node": "Write Meta draft error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Meta create creative",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta create creative": {
+      "main": [
+        [
+          {
+            "node": "Capture creative ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Capture creative ID": {
+      "main": [
+        [
+          {
+            "node": "Creative failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Creative failed?": {
+      "main": [
+        [
+          {
+            "node": "Write Meta draft error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Meta create paused ad",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta create paused ad": {
+      "main": [
+        [
+          {
+            "node": "Capture ad ID and draft summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Capture ad ID and draft summary": {
+      "main": [
+        [
+          {
+            "node": "Ad failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ad failed?": {
+      "main": [
+        [
+          {
+            "node": "Write Meta draft error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write DRAFTED row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should publish?": {
+      "main": [
+        [
+          {
+            "node": "Meta activate campaign",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta activate campaign": {
+      "main": [
+        [
+          {
+            "node": "Meta activate ad set",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta activate ad set": {
+      "main": [
+        [
+          {
+            "node": "Meta activate ad",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta activate ad": {
+      "main": [
+        [
+          {
+            "node": "Capture publish result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Capture publish result": {
+      "main": [
+        [
+          {
+            "node": "Publish failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Publish failed?": {
+      "main": [
+        [
+          {
+            "node": "Write publish error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write PUBLISHED row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "0d93a0b7-7c35-491b-b0a4-c092406a4d21",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "meta-ads"
+    },
+    {
+      "name": "google-sheets-queue"
+    }
+  ]
+}
